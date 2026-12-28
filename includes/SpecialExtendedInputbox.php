@@ -1,9 +1,12 @@
 <?php
 
+namespace MediaWiki\Extension\ExtendedInputbox;
+
 use MediaWiki\Html\Html;
+use MediaWiki\SpecialPage\SpecialPage;
 
 /**
- * Special:Extended-Inputbox — interface visuelle permettant de construire un bloc
+ * Special:ExtendedInputbox — interface visuelle permettant de construire un bloc
  * <inputbox> (natif + paramètres étendus par cette extension), puis de
  * l'insérer dans le wikitexte d'une page cible chargée depuis l'API, avec
  * prévisualisation et publication directe.
@@ -16,18 +19,19 @@ use MediaWiki\Html\Html;
  */
 class SpecialExtendedInputbox extends SpecialPage {
 
-	public function __construct() {
-		// Droit 'edit' : cette page ne sert qu'à préparer une modification de
-		// page wiki, donc un utilisateur qui ne peut pas éditer n'a rien à y
-		// faire. Les vérifications spécifiques à LA page cible choisie (protection,
-		// blocage, etc.) restent de toute façon refaites par l'API MediaWiki
-		// elle-même au moment de action=edit, et gérées côté JS.
-		parent::__construct( 'Extended-Inputbox' );
-	}
+        public function __construct() {
+                if ( version_compare( MW_VERSION, '1.46', '>=' ) ) {
+                        parent::__construct( 'ExtendedInputBox' );
+                } else {
+                        // @phan-suppress-next-line PhanParamTooMany
+                        parent::__construct( 'ExtendedInputBox', 'edit' );
+                }
+        }
 
-	public function getRestriction(): string {
-		return 'edit';
-	}
+        /** @inheritDoc */
+        public function getRestriction(): string {
+                return 'edit';
+        }
 
 	/**
 	 * Cette page elle-même n'écrit jamais rien en base : toute écriture passe
@@ -57,8 +61,8 @@ class SpecialExtendedInputbox extends SpecialPage {
 		$out->addModuleStyles( [ 'ext.extendedInputbox.special.styles' ] );
 		$out->addModules( [ 'ext.extendedInputbox.special' ] );
 
-		// Permet de préremplir le champ "page cible" via Special:Extended-Inputbox/Ma_page
-		// ou Special:Extended-Inputbox?target=Ma_page, pratique pour un lien direct
+		// Permet de préremplir le champ "page cible" via Special:ExtendedInputbox/Ma_page
+		// ou Special:ExtendedInputbox?target=Ma_page, pratique pour un lien direct
 		// depuis une autre page du wiki.
 		$requestedTarget = ( $subPage !== null && $subPage !== '' )
 			? $subPage
@@ -76,7 +80,7 @@ class SpecialExtendedInputbox extends SpecialPage {
 	 * Depuis MediaWiki 1.41, cette méthode doit renvoyer un objet Message
 	 * (et non une chaîne, ce qui est déprécié).
 	 *
-	 * @return \Message
+	 * @return \MediaWiki\Message\Message
 	 */
 	public function getDescription() {
 		return $this->msg( 'extendedinputbox-special' );
@@ -86,4 +90,5 @@ class SpecialExtendedInputbox extends SpecialPage {
 		return 'wiki';
 	}
 }
+
 
