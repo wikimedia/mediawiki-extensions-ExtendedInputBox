@@ -19,14 +19,19 @@ use MediaWiki\SpecialPage\SpecialPage;
  */
 class SpecialExtendedInputbox extends SpecialPage {
 
-	public function __construct() {
-		// Droit 'edit' : cette page ne sert qu'à préparer une modification de
-		// page wiki, donc un utilisateur qui ne peut pas éditer n'a rien à y
-		// faire. Les vérifications spécifiques à LA page cible choisie (protection,
-		// blocage, etc.) restent de toute façon refaites par l'API MediaWiki
-		// elle-même au moment de action=edit, et gérées côté JS.
-		parent::__construct( 'ExtendedInputBox', 'edit' );
-	}
+        public function __construct() {
+                if ( version_compare( MW_VERSION, '1.46', '>=' ) ) {
+                        parent::__construct( 'ExtendedInputBox' );
+                } else {
+                        // @phan-suppress-next-line PhanParamTooMany
+                        parent::__construct( 'ExtendedInputBox', 'edit' );
+                }
+        }
+
+        /** @inheritDoc */
+        public function getRestriction(): string {
+                return 'edit';
+        }
 
 	/**
 	 * Cette page elle-même n'écrit jamais rien en base : toute écriture passe
