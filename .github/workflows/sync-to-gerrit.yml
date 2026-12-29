@@ -7,6 +7,12 @@ on:
       - dev
       - REL1_43
       - REL1_47
+  workflow_dispatch:
+
+# Un seul run à la fois par branche, sans annuler un run en cours
+concurrency:
+  group: gerrit-sync-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   gerrit-sync:
@@ -17,37 +23,146 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup SSH for Gerrit
-        uses: webfactory/ssh-agent@v0.9.0
-        with:
-          ssh-private-key: ${{ secrets.GERRIT_SSH_KEY }}
-
       - name: Add Gerrit host key
         run: |
           mkdir -p ~/.ssh
           ssh-keyscan -p 29418 gerrit.wikimedia.org >> ~/.ssh/known_hosts
 
-      - name: Configure Git Author dynamically
+      - name: Cherry-pick new commits and push to Gerrit
+        env:
+          JANUS_EMAIL: janusdevikidia@mailo.com
+          JANUS_SSH_KEY: ${{ secrets.GERRIT_SSH_KEY }}
+          JANUS_SSH_URL: ${{ secrets.GERRIT_SSH_URL }}
+          CELIAN_EMAIL: developper@celian.fr.eu.org
+          CELIAN_SSH_KEY: ${{ secrets.CELIAN_GERRIT_SSH_KEY }}
+          CELIAN_SSH_URL: ${{ secrets.CELIAN_GERRIT_SSH_URL }}
+          BRANCH: ${{ github.ref_name }}
+          MAX_COMMITS: 20
         run: |
-          COMMITTER_NAME="$(git log -1 --pretty=format:'%an')"
-          COMMITTER_EMAIL="$(git log -1 --pretty=format:'%ae')"
+          set -euo pipefail
 
-          echo "Committing as: $COMMITTER_NAME <$COMMITTER_EMAIL>"
-
-          git config --global user.name "$COMMITTER_NAME"
-          git config --global user.email "$COMMITTER_EMAIL"
-
-      - name: Push to Gerrit
-        run: |
-          git remote add gerrit "${{ secrets.GERRIT_SSH_URL }}"
-
-          BRANCH="${{ github.ref_name }}"
           TARGET_BRANCH="$BRANCH"
-
-          if [ "$BRANCH" == "main" ]; then
+          if [ "$BRANCH" = "main" ]; then
             TARGET_BRANCH="master"
           fi
 
-          echo "Pushing $BRANCH to Gerrit (refs/for/$TARGET_BRANCH)..."
+          # Une clé par fichier : un agent SSH avec deux clés proposerait
+          # toujours la première à Gerrit.
+          KEY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$KEY_DIR"' EXIT
 
-          git push gerrit HEAD:refs/for/$TARGET_BRANCH
+          # Identité (JANUS ou CELIAN) d'après l'e-mail de l'auteur
+          identity_of() {
+            local email
+            email="$(git log -1 --format='%ae' "$1" | tr '[:upper:]' '[:lower:]')"
+            case "$email" in
+              "$JANUS_EMAIL")  echo JANUS ;;
+              "$CELIAN_EMAIL") echo CELIAN ;;
+              *) echo "::error::Auteur inconnu pour $1 : $email" >&2; return 1 ;;
+            esac
+          }
+
+          # Sélectionne la clé et l'URL d'une identité
+          use_identity() {
+            local key_var="${1}_SSH_KEY" url_var="${1}_SSH_URL"
+            if [ -z "${!key_var}" ] || [ -z "${!url_var}" ]; then
+              echo "::error::Secrets SSH manquants pour $1." >&2
+              return 1
+            fi
+            (umask 077; printf '%s\n' "${!key_var}" | tr -d '\r' > "$KEY_DIR/$1")
+            export GIT_SSH_COMMAND="ssh -i $KEY_DIR/$1 -o IdentitiesOnly=yes"
+            GERRIT_URL="${!url_var}"
+          }
+
+          use_identity JANUS
+          git remote add gerrit "$GERRIT_URL"
+          git fetch gerrit "$TARGET_BRANCH"
+
+          SOURCE_SHA="$(git rev-parse HEAD)"
+
+          # Commits présents sur GitHub mais pas (encore) dans Gerrit
+          COMMITS="$(git rev-list --reverse --no-merges --cherry-pick --right-only \
+            "gerrit/$TARGET_BRANCH...$SOURCE_SHA")"
+
+          if [ -z "$COMMITS" ]; then
+            echo "Rien à envoyer : Gerrit contient déjà tout le contenu de $BRANCH."
+            exit 0
+          fi
+
+          COUNT="$(echo "$COMMITS" | wc -l)"
+          echo "$COUNT commit(s) à envoyer vers refs/for/$TARGET_BRANCH :"
+          for c in $COMMITS; do git log -1 --format='  %h %s (%ae)' "$c"; done
+
+          if [ "$COUNT" -gt "$MAX_COMMITS" ]; then
+            echo "::error::$COUNT commits à envoyer (> $MAX_COMMITS). Vérifie manuellement la divergence GitHub/Gerrit."
+            exit 1
+          fi
+
+          # On vérifie tous les auteurs et secrets avant de pousser quoi que ce soit
+          for c in $COMMITS; do
+            id="$(identity_of "$c")"
+            use_identity "$id"
+          done
+
+          push_as() {
+            use_identity "$1"
+            echo "Push vers refs/for/$TARGET_BRANCH avec le compte $1..."
+            local output status=0
+            output="$(git push "$GERRIT_URL" "HEAD:refs/for/$TARGET_BRANCH" 2>&1)" || status=$?
+            echo "$output"
+            if [ "$status" -ne 0 ]; then
+              if echo "$output" | grep -qi 'no new changes'; then
+                echo "Gerrit a déjà ces changements : OK."
+              else
+                exit "$status"
+              fi
+            fi
+          }
+
+          git checkout -q -B gerrit-sync "gerrit/$TARGET_BRANCH"
+
+          CURRENT=""
+          for c in $COMMITS; do
+            id="$(identity_of "$c")"
+
+            # Changement d'auteur : on pousse la série précédente avec sa clé
+            if [ -n "$CURRENT" ] && [ "$CURRENT" != "$id" ]; then
+              push_as "$CURRENT"
+              CURRENT=""
+            fi
+
+            # Committer = auteur d'origine (Gerrit vérifie son e-mail).
+            # Date figée : un re-run produit exactement le même SHA.
+            email_var="${id}_EMAIL"
+            export GIT_COMMITTER_NAME="$(git log -1 --format='%an' "$c")"
+            export GIT_COMMITTER_EMAIL="${!email_var}"
+            export GIT_COMMITTER_DATE="$(git log -1 --format='%cI' "$c")"
+
+            if ! git cherry-pick "$c"; then
+              if git diff --cached --quiet && git diff --quiet; then
+                echo "Commit $c vide une fois appliqué sur Gerrit : ignoré."
+                git cherry-pick --skip || git cherry-pick --abort || true
+                continue
+              fi
+              echo "::error::Conflit en appliquant $c sur gerrit/$TARGET_BRANCH."
+              git status --short
+              git cherry-pick --abort || true
+              exit 1
+            fi
+
+            # Change-Id déterministe, dérivé du SHA GitHub
+            if ! git log -1 --format=%B | grep -q '^Change-Id: '; then
+              CHANGE_ID="I$(printf 'github-%s-%s' "$c" "$TARGET_BRANCH" | sha1sum | cut -c1-40)"
+              git log -1 --format=%B \
+                | git interpret-trailers --if-exists doNothing --trailer "Change-Id: $CHANGE_ID" \
+                > "$KEY_DIR/msg.txt"
+              git commit --amend -q -F "$KEY_DIR/msg.txt"
+            fi
+            CURRENT="$id"
+          done
+
+          if [ -n "$CURRENT" ]; then
+            push_as "$CURRENT"
+          else
+            echo "Aucun nouveau commit après cherry-pick, rien à pousser."
+          fi
